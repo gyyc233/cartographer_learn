@@ -61,6 +61,13 @@ namespace mapping {
 // Each node has been matched against one or more submaps (adding a constraint
 // for each match), both poses of nodes and of submaps are to be optimized.
 // All constraints are between a submap i and a node j.
+
+// 实现了SPA的位姿闭环方法
+// 它被拓展用于子地图：
+// 每个节点与一个或者多个子图匹配（为每次匹配添加一个约束）
+// 节点和子地图的位姿都要优化
+// 所有约束都在子地图i与节点j之间
+
 class PoseGraph2D : public PoseGraph {
  public:
   PoseGraph2D(
@@ -255,11 +262,11 @@ class PoseGraph2D : public PoseGraph {
   int num_nodes_since_last_loop_closure_ GUARDED_BY(mutex_) = 0;
 
   // Current optimization problem.
-  std::unique_ptr<optimization::OptimizationProblem2D> optimization_problem_;
-  constraints::ConstraintBuilder2D constraint_builder_;
+  std::unique_ptr<optimization::OptimizationProblem2D> optimization_problem_; // 当前优化问题
+  constraints::ConstraintBuilder2D constraint_builder_; // 异步线程搜约束，做scan matching
 
   // Thread pool used for handling the work queue.
-  common::ThreadPool* const thread_pool_;
+  common::ThreadPool* const thread_pool_; // 后台线程池
 
   // List of all trimmers to consult when optimizations finish.
   std::vector<std::unique_ptr<PoseGraphTrimmer>> trimmers_ GUARDED_BY(mutex_);

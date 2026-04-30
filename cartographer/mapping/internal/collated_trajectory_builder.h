@@ -54,6 +54,7 @@ class CollatedTrajectoryBuilder : public TrajectoryBuilderInterface {
   void AddSensorData(
       const std::string& sensor_id,
       const sensor::TimedPointCloudData& timed_point_cloud_data) override {
+    // 使用 sensor::MakeDispatchable(...) 包装
     AddData(sensor::MakeDispatchable(sensor_id, timed_point_cloud_data));
   }
 
@@ -70,6 +71,8 @@ class CollatedTrajectoryBuilder : public TrajectoryBuilderInterface {
   void AddSensorData(
       const std::string& sensor_id,
       const sensor::FixedFramePoseData& fixed_frame_pose_data) override {
+    // 如果配置要求 collate，就走 AddData() 进 collator
+    // 否则就直接转发给 wrapped_trajectory_builder_
     if (collate_fixed_frame_) {
       AddData(sensor::MakeDispatchable(sensor_id, fixed_frame_pose_data));
       return;
@@ -89,6 +92,8 @@ class CollatedTrajectoryBuilder : public TrajectoryBuilderInterface {
 
   void AddLocalSlamResultData(std::unique_ptr<mapping::LocalSlamResultData>
                                   local_slam_result_data) override {
+    // 这里不是传统的传感器，而是一个 LocalSlamResultData
+    // 可以是一条 trajectory 上所有需要按时间统一调度的数据事件
     AddData(std::move(local_slam_result_data));
   }
 
@@ -98,11 +103,11 @@ class CollatedTrajectoryBuilder : public TrajectoryBuilderInterface {
   void HandleCollatedSensorData(const std::string& sensor_id,
                                 std::unique_ptr<sensor::Data> data);
 
-  sensor::CollatorInterface* const sensor_collator_;
-  const bool collate_landmarks_;
-  const bool collate_fixed_frame_;
-  const int trajectory_id_;
-  std::unique_ptr<TrajectoryBuilderInterface> wrapped_trajectory_builder_;
+  sensor::CollatorInterface* const sensor_collator_; // 外部给它的collator
+  const bool collate_landmarks_; // landmark 是否也参与时序整理
+  const bool collate_fixed_frame_; // fixed frame pose 是否也参与整理
+  const int trajectory_id_; // 这层包装对应哪条 trajectory
+  std::unique_ptr<TrajectoryBuilderInterface> wrapped_trajectory_builder_; // 真正处理数据的下游 builder
 
   // Time at which we last logged the rates of incoming sensor data.
   std::chrono::steady_clock::time_point last_logging_time_;

@@ -57,6 +57,8 @@ PoseGraph2D::PoseGraph2D(
       optimization_problem_(std::move(optimization_problem)),
       constraint_builder_(options_.constraint_builder_options(), thread_pool),
       thread_pool_(thread_pool) {
+  // 把找约束委托给 constraint_builder_，它在后台线程池里做scan matching
+  // 把数值优化委托给 optimization_problem_，它在前台线程里做数值优化
   if (options.has_overlapping_submaps_trimmer_2d()) {
     const auto& trimmer_options = options.overlapping_submaps_trimmer_2d();
     AddTrimmer(absl::make_unique<OverlappingSubmapsTrimmer2D>(
@@ -123,6 +125,12 @@ std::vector<SubmapId> PoseGraph2D::InitializeGlobalSubmapPoses(
   return {front_submap_id, last_submap_id};
 }
 
+/// @brief 把节点和新子图登记到图状态中
+/// @param constant_data 
+/// @param trajectory_id 
+/// @param insertion_submaps 
+/// @param optimized_pose 
+/// @return 
 NodeId PoseGraph2D::AppendNode(
     std::shared_ptr<const TrajectoryNode::Data> constant_data,
     const int trajectory_id,
@@ -130,13 +138,16 @@ NodeId PoseGraph2D::AppendNode(
     const transform::Rigid3d& optimized_pose) {
   absl::MutexLock locker(&mutex_);
   AddTrajectoryIfNeeded(trajectory_id);
+  // 如果 trajectory 已经 finished 或 deleted，理论上不应该再加 node
   if (!CanAddWorkItemModifying(trajectory_id)) {
     LOG(WARNING) << "AddNode was called for finished or deleted trajectory.";
   }
+  // 把新节点数据（节点数据+global_T_node初值）追加到 data_.trajectory_nodes，返回这个节点在pose pragh中的ID
   const NodeId node_id = data_.trajectory_nodes.Append(
       trajectory_id, TrajectoryNode{constant_data, optimized_pose});
   ++data_.num_trajectory_nodes;
   // Test if the 'insertion_submap.back()' is one we never saw before.
+  // 若 insertion_submaps.back() 是个未见过的新submap 就把它也登记到 data_.submap_data
   if (data_.submap_data.SizeOfTrajectoryOrZero(trajectory_id) == 0 ||
       std::prev(data_.submap_data.EndOfTrajectory(trajectory_id))
               ->data.submap != insertion_submaps.back()) {
@@ -151,19 +162,32 @@ NodeId PoseGraph2D::AppendNode(
   return node_id;
 }
 
+/// @brief 前端 local SLAM 生成一个新节点后，把它加入后端 pose graph，并安排后台计算约束
+/// @param constant_data 节点数据，里面有时间、点云、local_pose、重力对齐等
+/// @param trajectory_id 这条轨迹的 ID
+/// @param insertion_submaps 这个节点被插入过的 submap
+/// @return 
 NodeId PoseGraph2D::AddNode(
     std::shared_ptr<const TrajectoryNode::Data> constant_data,
     const int trajectory_id,
     const std::vector<std::shared_ptr<const Submap2D>>& insertion_submaps) {
+  // 1. 先给一个当前版本的全局位姿猜测 optimized_pose
+  // GetLocalToGlobalTransform(trajectory_id) 得到 global_T_local，再乘以 local_pose
+  // 得到 global_T_node 的猜测值 optimized_pose
   const transform::Rigid3d optimized_pose(
       GetLocalToGlobalTransform(trajectory_id) * constant_data->local_pose);
 
+  // 2. 把 node 塞进数据结构
   const NodeId node_id = AppendNode(constant_data, trajectory_id,
                                     insertion_submaps, optimized_pose);
   // We have to check this here, because it might have changed by the time we
   // execute the lambda.
+  // 是否刚完成了一个 submap，在 Cartographer 2D 里，一般会同时维护两个 active submap
+  // insertion_submaps.front() 通常是较老的那个 active submap
+  // 当老 submap 插入了足够多 scans 后，它会变成 finished
   const bool newly_finished_submap =
       insertion_submaps.front()->insertion_finished();
+  // 3. 把找约束的任务添加到后台线程池里，异步执行
   AddWorkItem([=]() LOCKS_EXCLUDED(mutex_) {
     return ComputeConstraintsForNode(node_id, insertion_submaps,
                                      newly_finished_submap);
@@ -171,18 +195,25 @@ NodeId PoseGraph2D::AddNode(
   return node_id;
 }
 
+/// @brief 把一个后端任务加入 PoseGraph2D 的工作队列，并确保有后台线程会去消费这个队列
+/// @param work_item 
 void PoseGraph2D::AddWorkItem(
     const std::function<WorkItem::Result()>& work_item) {
+  // work_queue_ 是共享队列，可能被前端线程添加任务，也可能被后端线程消费任务，所以要加锁
   absl::MutexLock locker(&work_queue_mutex_);
+  // 创建新的工作队列，之后一直往这里push任务
   if (work_queue_ == nullptr) {
     work_queue_ = absl::make_unique<WorkQueue>();
     auto task = absl::make_unique<common::Task>();
+    // DrainWorkQueue 会不断取出任务执行，直到队列空
     task->SetWorkItem([this]() { DrainWorkQueue(); });
     thread_pool_->Schedule(std::move(task));
   }
   const auto now = std::chrono::steady_clock::now();
+  // 任务入队，例如前面的 ComputeConstraintsForNode
   work_queue_->push_back({now, work_item});
   kWorkQueueSizeMetric->Set(work_queue_->size());
+  // 当前时间 - 队列最早任务的入队时间
   kWorkQueueDelayMetric->Set(
       std::chrono::duration_cast<std::chrono::duration<double>>(
           now - work_queue_->front().time)
@@ -190,15 +221,22 @@ void PoseGraph2D::AddWorkItem(
 }
 
 void PoseGraph2D::AddTrajectoryIfNeeded(const int trajectory_id) {
+  // 利用了 map/operator[]，如果 trajectory_id 不存在，就会创建默认值，否则返回已有值
   data_.trajectories_state[trajectory_id];
+  // 检查 trajectory_id 对应的轨迹状态，不能是 finished 或 deleted
   CHECK(data_.trajectories_state.at(trajectory_id).state !=
         TrajectoryState::FINISHED);
   CHECK(data_.trajectories_state.at(trajectory_id).state !=
         TrajectoryState::DELETED);
+  // 防止中间状态 轨迹还没完全标记为 DELETED，但已经开始执行删除/裁剪流程
   CHECK(data_.trajectories_state.at(trajectory_id).deletion_state ==
         InternalTrajectoryState::DeletionState::NORMAL);
+  // 把 trajectory 加入连通性结构
+  // trajectory_connectivity_state 用来维护多条 trajectory 之间的连接关系
   data_.trajectory_connectivity_state.Add(trajectory_id);
   // Make sure we have a sampler for this trajectory.
+  // 每条 trajectory 都需要一个全局定位采样器
+  // FixedRatioSampler 的作用是按固定概率决定某些节点是否参与 global localization / 全局约束搜索
   if (!global_localization_samplers_[trajectory_id]) {
     global_localization_samplers_[trajectory_id] =
         absl::make_unique<common::FixedRatioSampler>(
@@ -258,25 +296,36 @@ void PoseGraph2D::AddLandmarkData(int trajectory_id,
   });
 }
 
+/// @brief 决定node与某个finished_submap是否要搜索匹配约束
+// 不是把约束写进 data_.constraints，而是把任务交给 constraint_builder_
+/// @param node_id 
+/// @param submap_id 
 void PoseGraph2D::ComputeConstraint(const NodeId& node_id,
                                     const SubmapId& submap_id) {
-  bool maybe_add_local_constraint = false;
-  bool maybe_add_global_constraint = false;
+  bool maybe_add_local_constraint = false; // 在一个较小的搜索窗口匹配，用已有 global pose 推一个初值
+  bool maybe_add_global_constraint = false; // 全局搜索，不依赖很准的初值
   const TrajectoryNode::Data* constant_data;
   const Submap2D* submap;
   {
     absl::MutexLock locker(&mutex_);
+    // 能走到 ComputeConstraint 的 submap 必须是 finished
     CHECK(data_.submap_data.at(submap_id).state == SubmapState::kFinished);
+    // 又检查一次
     if (!data_.submap_data.at(submap_id).submap->insertion_finished()) {
       // Uplink server only receives grids when they are finished, so skip
       // constraint search before that.
+      // 检查两次的原因：某些场景下，pose graph 的状态可能认为 submap finished，
+      // 但真正的栅格数据还没准备好或没接收到。所以如果 submap 自身还没完成插入，就跳过约束搜索
       return;
     }
 
     const common::Time node_time = GetLatestNodeTime(node_id, submap_id);
+    // last_connection_time 这两条 trajectory 上次建立连接的时间
     const common::Time last_connection_time =
         data_.trajectory_connectivity_state.LastConnectionTime(
             node_id.trajectory_id, submap_id.trajectory_id);
+
+    // 如果 node 和 submap 属于同一条 trajectory 或者 不同 trajectory 之间最近刚有过连接
     if (node_id.trajectory_id == submap_id.trajectory_id ||
         node_time <
             last_connection_time +
@@ -286,67 +335,105 @@ void PoseGraph2D::ComputeConstraint(const NodeId& node_id,
       // has been a recent global constraint that ties that node's trajectory to
       // the submap's trajectory, it suffices to do a match constrained to a
       // local search window.
+
+      // 说明两条轨迹最近已经被 global constraint 连起来过，还没过多久
+      // 已有全局位姿初值大概率比较靠谱，只需要做局部窗口搜索
       maybe_add_local_constraint = true;
     } else if (global_localization_samplers_[node_id.trajectory_id]->Pulse()) {
+      // 否则按采样比例尝试全局搜索
       maybe_add_global_constraint = true;
     }
+    // 取出 node data and submap data
     constant_data = data_.trajectory_nodes.at(node_id).constant_data.get();
     submap = static_cast<const Submap2D*>(
         data_.submap_data.at(submap_id).submap.get());
   }
 
   if (maybe_add_local_constraint) {
+    // node to submap T 的初值
+    // initial_relative_pose = global_T_submap^-1 * global_T_node = submap_T_node
     const transform::Rigid2d initial_relative_pose =
         optimization_problem_->submap_data()
             .at(submap_id)
             .global_pose.inverse() *
         optimization_problem_->node_data().at(node_id).global_pose_2d;
+    // 提交一个局部约束搜索任务，如果匹配成功，会生成一个 INTER_SUBMAP 外部约束
     constraint_builder_.MaybeAddConstraint(
         submap_id, submap, node_id, constant_data, initial_relative_pose);
   } else if (maybe_add_global_constraint) {
+    // 全局搜索会在更大甚至全局范围尝试匹配
     constraint_builder_.MaybeAddGlobalConstraint(submap_id, submap, node_id,
                                                  constant_data);
   }
 }
 
+/// @brief 给新加入的节点建立约束，并判断是否该触发一次全局优化
+/// @param node_id 节点id
+/// @param insertion_submaps 节点关联的子图
+/// @param newly_finished_submap 新增加的子图
+/// @return 
 WorkItem::Result PoseGraph2D::ComputeConstraintsForNode(
     const NodeId& node_id,
     std::vector<std::shared_ptr<const Submap2D>> insertion_submaps,
     const bool newly_finished_submap) {
-  std::vector<SubmapId> submap_ids;
-  std::vector<SubmapId> finished_submap_ids;
-  std::set<NodeId> newly_finished_submap_node_ids;
+  std::vector<SubmapId> submap_ids; // insertion_submaps 对应的后端 SubmapId
+  std::vector<SubmapId> finished_submap_ids; // 当前已经 finished、可以参与约束搜索的 submap
+  std::set<NodeId> newly_finished_submap_node_ids; // 如果这次有 submap 刚完成，记录已经插入过它的节点，避免重复搜索约束
   {
     absl::MutexLock locker(&mutex_);
+    // 读取，修改 pose graph 状态
     const auto& constant_data =
         data_.trajectory_nodes.at(node_id).constant_data;
+    // 1. InitializeGlobalSubmapPoses 确保 insertion_submaps 在优化问题中有相应的 global pose
     submap_ids = InitializeGlobalSubmapPoses(
         node_id.trajectory_id, constant_data->time, insertion_submaps);
     CHECK_EQ(submap_ids.size(), insertion_submaps.size());
+
+    // 2. 选择当前匹配用的 submap
+    // 通常 insertion_submaps.front() 是老的 active submap，也就是当前 scan 主要匹配/插入的那个 submap
     const SubmapId matching_id = submap_ids.front();
+    // 计算节点的 2d local pose
+    // constant_data->local_pose 是3D形式 local_T_tracking
+    // 但是 PoseGraph2D 优化的是 2D 位姿，所以要投影成 local_T_node_2d 
+    // 去掉 roll/pitch 的重力倾斜，再 Project2D 得到平面上的 x y yaw
     const transform::Rigid2d local_pose_2d =
         transform::Project2D(constant_data->local_pose *
                              transform::Rigid3d::Rotation(
                                  constant_data->gravity_alignment.inverse()));
+    // 计算节点的 global pose 初值
+    // global_T_node  = global_T_submap * submap_T_local * local_T_node
     const transform::Rigid2d global_pose_2d =
         optimization_problem_->submap_data().at(matching_id).global_pose *
         constraints::ComputeSubmapPose(*insertion_submaps.front()).inverse() *
         local_pose_2d;
+
+    // 3. 把节点加入优化问题
     optimization_problem_->AddTrajectoryNode(
         matching_id.trajectory_id,
         optimization::NodeSpec2D{constant_data->time, local_pose_2d,
                                  global_pose_2d,
                                  constant_data->gravity_alignment});
+
+    // 4. 添加 INTRA_SUBMAP 内部约束
+    // 遍历当前node被插入过的submap
     for (size_t i = 0; i < insertion_submaps.size(); ++i) {
       const SubmapId submap_id = submap_ids[i];
       // Even if this was the last node added to 'submap_id', the submap will
       // only be marked as finished in 'data_.submap_data' further below.
+      // 未 finished 的 insertion_submaps 不会和 node 做搜索匹配
+      // 它们只和当前 node 直接建立 INTRA_SUBMAP 约束
       CHECK(data_.submap_data.at(submap_id).state ==
             SubmapState::kNoConstraintSearch);
+      // 记录这个 node 属于这个 submap
       data_.submap_data.at(submap_id).node_ids.emplace(node_id);
+      // 然后计算 node 相对于 submap 的局部约束
+      // submap_T_node = submap_T_local * local_T_node
       const transform::Rigid2d constraint_transform =
           constraints::ComputeSubmapPose(*insertion_submaps[i]).inverse() *
           local_pose_2d;
+      // 加入INTRA_SUBMAP内部约束列表
+      // 这类约束是确定的，因为这个 node 本来就插入过这些 submap，不需要再 scan matching 搜索
+      // 这个 node 在这个 submap 里的相对位置，来自 local SLAM，可信度用 matcher weight 表示
       data_.constraints.push_back(
           Constraint{submap_id,
                      node_id,
@@ -360,26 +447,37 @@ WorkItem::Result PoseGraph2D::ComputeConstraintsForNode(
     // trajectories scheduled for deletion.
     // TODO(danielsievers): Add a member variable and avoid having to copy
     // them out here.
+    // 5.遍历所有 submap，找出已经 finished 的 submap
     for (const auto& submap_id_data : data_.submap_data) {
       if (submap_id_data.data.state == SubmapState::kFinished) {
+        // 确保当前 node 没有插入过这些 finished submap
+        // 因为插入过的已经有 INTRA_SUBMAP 约束了，不需要再作为外部匹配约束搜索
         CHECK_EQ(submap_id_data.data.node_ids.count(node_id), 0);
         finished_submap_ids.emplace_back(submap_id_data.id);
       }
     }
+
+    // 6. 如果这次有 submap 刚刚完成
+    // 如果 newly_finished_submap == true，说明 submap_ids.front() 这个老 active submap 现在刚完成
     if (newly_finished_submap) {
       const SubmapId newly_finished_submap_id = submap_ids.front();
       InternalSubmapData& finished_submap_data =
           data_.submap_data.at(newly_finished_submap_id);
+      // 把状态从 kNoConstraintSearch 变成 kFinished，表示这个 submap 已经完成，可以参与约束搜索了
       CHECK(finished_submap_data.state == SubmapState::kNoConstraintSearch);
       finished_submap_data.state = SubmapState::kFinished;
+      // 并记录已经插入过这个 submap 的 nodes
+      // 这些 nodes 不需要再和这个 submap 做额外 scan matching，因为已经有 intra-submap 约束
       newly_finished_submap_node_ids = finished_submap_data.node_ids;
     }
   }
 
+  // 7. 当前新node去匹配所有旧的finished submap
   for (const auto& submap_id : finished_submap_ids) {
     ComputeConstraint(node_id, submap_id);
   }
 
+  // 如果一个submap刚完成，它就变成了可用于回环搜索的目标，让所有的旧node都尝试与这个新的finished submap匹配
   if (newly_finished_submap) {
     const SubmapId newly_finished_submap_id = submap_ids.front();
     // We have a new completed submap, so we look into adding constraints for
@@ -391,9 +489,12 @@ WorkItem::Result PoseGraph2D::ComputeConstraintsForNode(
       }
     }
   }
+
+  // 8. 通知 constraint builder 这个 node 的约束任务完成了
   constraint_builder_.NotifyEndOfNode();
   absl::MutexLock locker(&mutex_);
   ++num_nodes_since_last_loop_closure_;
+  // 9. 如果超过配置，触发一次全局优化 kRunOptimization
   if (options_.optimize_every_n_nodes() > 0 &&
       num_nodes_since_last_loop_closure_ > options_.optimize_every_n_nodes()) {
     return WorkItem::Result::kRunOptimization;
@@ -441,15 +542,27 @@ void PoseGraph2D::DeleteTrajectoriesIfNeeded() {
   }
 }
 
+/// @brief 约束搜索完后，进入优化
+/// @param result 
 void PoseGraph2D::HandleWorkQueue(
     const constraints::ConstraintBuilder2D::Result& result) {
   {
     absl::MutexLock locker(&mutex_);
+    // 1. 合入约束结果 result 是 ConstraintBuilder2D 搜索出来的一批INTER_SUBMA约束
+    // 比如当前 node 和历史 finished submap 匹配成功
+    // 跨 trajectory 匹配成功
+    // 回环匹配成功
     data_.constraints.insert(data_.constraints.end(), result.begin(),
                              result.end());
+
+    // 前面 ComputeConstraintsForNode 里直接添加的 INTRA_SUBMAP 约束已经在 data_.constraints 里了
+    // 这里插入的是 constraint builder 算出来的那批约束
   }
+
+  // 2. 运行全局优化 优化出更一致的 global_T_node global_T_submap
   RunOptimization();
 
+  // 3. 若注册了优化回调则通知外部
   if (global_slam_optimization_callback_) {
     std::map<int, NodeId> trajectory_id_to_last_optimized_node_id;
     std::map<int, SubmapId> trajectory_id_to_last_optimized_submap_id;
@@ -470,6 +583,7 @@ void PoseGraph2D::HandleWorkQueue(
             std::prev(submap_data.EndOfTrajectory(trajectory_id))->id);
       }
     }
+    // 3. 这里回调，让外部知道全局 SLAM 优化完成了，最新优化结果覆盖到这些 node/submap
     global_slam_optimization_callback_(
         trajectory_id_to_last_optimized_submap_id,
         trajectory_id_to_last_optimized_node_id);
@@ -477,10 +591,18 @@ void PoseGraph2D::HandleWorkQueue(
 
   {
     absl::MutexLock locker(&mutex_);
+    // 4. 根据新约束更新 trajectory 连通性
     for (const Constraint& constraint : result) {
+      // 如果新约束连接了两条 trajectory，比如 trajectory 0 的 node 和 trajectory 1 的 submap 那 这两条 trajectory 就认为联通
+      // UpdateTrajectoryConnectivity 会更新 data_.trajectory_connectivity_state
+      // 这会影响后续 ComputeConstraint 里是做 local search 还是 global search
       UpdateTrajectoryConnectivity(constraint);
     }
+
+    // 5. 某些 trajectory 被标记为删除，这里会在优化后执行清理
     DeleteTrajectoriesIfNeeded();
+
+    // 6. trimmer 用来裁剪 pose graph 中不再需要的内容
     TrimmingHandle trimming_handle(this);
     for (auto& trimmer : trimmers_) {
       trimmer->Trim(&trimming_handle);
@@ -492,11 +614,15 @@ void PoseGraph2D::HandleWorkQueue(
                        }),
         trimmers_.end());
 
+    // 7. 重置距离上次优化的节点计数
     num_nodes_since_last_loop_closure_ = 0;
 
     // Update the gauges that count the current number of constraints.
+    // 更新约束数量指标 这些指标能看出当前回环/跨轨迹约束数量
     double inter_constraints_same_trajectory = 0;
     double inter_constraints_different_trajectory = 0;
+
+    // 只统计 INTER_SUBMAP 外部约束
     for (const auto& constraint : data_.constraints) {
       if (constraint.tag ==
           cartographer::mapping::PoseGraph::Constraint::INTRA_SUBMAP) {
@@ -514,6 +640,8 @@ void PoseGraph2D::HandleWorkQueue(
         inter_constraints_different_trajectory);
   }
 
+  // 继续消费后端工作队列
+  // 在等待约束搜索和优化期间，前端可能又添加了新的 node，队列里可能已经堆了新的 work item
   DrainWorkQueue();
 }
 
@@ -606,6 +734,8 @@ void PoseGraph2D::WaitForAllComputations() {
   std::cout << "\r\x1b[KOptimizing: Done.     " << std::endl;
 }
 
+/// @brief 删除某个轨迹
+/// @param trajectory_id 
 void PoseGraph2D::DeleteTrajectory(const int trajectory_id) {
   {
     absl::MutexLock locker(&mutex_);
@@ -858,6 +988,9 @@ void PoseGraph2D::RunFinalOptimization() {
   WaitForAllComputations();
 }
 
+/// @brief 先用所有约束调用 Solve() 优化 node/submap/landmark 的 global pose；
+/// 然后把优化后的 2D node pose 加回重力姿态写成 3D global pose；
+/// 对尚未进入优化问题的新节点做 global 坐标系外推迁移；最后更新 landmark 和 submap 的全局优化结果缓存
 void PoseGraph2D::RunOptimization() {
   if (optimization_problem_->submap_data().empty()) {
     return;
@@ -867,14 +1000,22 @@ void PoseGraph2D::RunOptimization() {
   // data_.constraints, data_.frozen_trajectories and data_.landmark_nodes
   // when executing the Solve. Solve is time consuming, so not taking the mutex
   // before Solve to avoid blocking foreground processing.
+  // Solve() 很耗时，所以这里刻意不持有 mutex_，避免阻塞前端处理传感器数据
+
+  // 1. solve 执行后端优化 node-submap 约束; 每条轨迹的状态，例如 active/frozen; data_.landmark_nodes
   optimization_problem_->Solve(data_.constraints, GetTrajectoryStates(),
                                data_.landmark_nodes);
   absl::MutexLock locker(&mutex_);
+  // 加锁写回优化结果
+  const auto& submap_data = optimization_problem_->submap_data(); // 优化后的 submap global pose
+  const auto& node_data = optimization_problem_->node_data(); // 优化后的 node global pose
 
-  const auto& submap_data = optimization_problem_->submap_data();
-  const auto& node_data = optimization_problem_->node_data();
+  // 2. 写回已经参与优化的 node global pose
   for (const int trajectory_id : node_data.trajectory_ids()) {
     for (const auto& node : node_data.trajectory(trajectory_id)) {
+      // node.data.global_pose_2d 优化后的2D位姿
+      // gravity_alignment 该节点的重力对齐信息
+      // data_.trajectory_nodes[node].global_pose: 最终用于查询/显示的 3D global pose
       auto& mutable_trajectory_node = data_.trajectory_nodes.at(node.id);
       mutable_trajectory_node.global_pose =
           transform::Embed3D(node.data.global_pose_2d) *
@@ -884,17 +1025,24 @@ void PoseGraph2D::RunOptimization() {
 
     // Extrapolate all point cloud poses that were not included in the
     // 'optimization_problem_' yet.
+    // 3. 外推还没进优化问题的新节点
     const auto local_to_new_global =
         ComputeLocalToGlobalTransform(submap_data, trajectory_id);
     const auto local_to_old_global = ComputeLocalToGlobalTransform(
         data_.global_submap_poses_2d, trajectory_id);
+    // 把“未优化的新节点”的 global pose 从旧 global 系转换到新 global 系
+    // 把旧 global 坐标下的位姿转换到新 global 坐标下
     const transform::Rigid3d old_global_to_new_global =
         local_to_new_global * local_to_old_global.inverse();
 
+    // 4. 找到最后一个被优化的节点
     const NodeId last_optimized_node_id =
         std::prev(node_data.EndOfTrajectory(trajectory_id))->id;
+    
+    // 5. 然后从它后面的节点开始
     auto node_it =
         std::next(data_.trajectory_nodes.find(last_optimized_node_id));
+    // 6. 把未优化节点的 global pose 也变换到新 global 下
     for (; node_it != data_.trajectory_nodes.EndOfTrajectory(trajectory_id);
          ++node_it) {
       auto& mutable_trajectory_node = data_.trajectory_nodes.at(node_it->id);
@@ -902,9 +1050,13 @@ void PoseGraph2D::RunOptimization() {
           old_global_to_new_global * mutable_trajectory_node.global_pose;
     }
   }
+  
+  // 7. 如果有 landmark，优化后也把 landmark 的 global pose 写回 data_
   for (const auto& landmark : optimization_problem_->landmark_data()) {
     data_.landmark_nodes[landmark.first].global_landmark_pose = landmark.second;
   }
+
+  // 8. 保存最新 submap global poses
   data_.global_submap_poses_2d = submap_data;
 }
 
@@ -936,6 +1088,8 @@ bool PoseGraph2D::CanAddWorkItemModifying(int trajectory_id) {
   return true;
 }
 
+/// @brief 获取节点全局状态
+/// @return 
 MapById<NodeId, TrajectoryNode> PoseGraph2D::GetTrajectoryNodes() const {
   absl::MutexLock locker(&mutex_);
   return data_.trajectory_nodes;
@@ -1021,6 +1175,8 @@ PoseGraph2D::GetFixedFramePoseData() const {
   return optimization_problem_->fixed_frame_pose_data();
 }
 
+/// @brief 当前地图中的约束
+/// @return 
 std::vector<PoseGraphInterface::Constraint> PoseGraph2D::constraints() const {
   std::vector<PoseGraphInterface::Constraint> result;
   absl::MutexLock locker(&mutex_);
@@ -1068,6 +1224,9 @@ transform::Rigid3d PoseGraph2D::GetInterpolatedGlobalTrajectoryPose(
       .transform;
 }
 
+/// @brief 当前 trajectory 的局部到全局变换
+/// @param trajectory_id 
+/// @return 
 transform::Rigid3d PoseGraph2D::GetLocalToGlobalTransform(
     const int trajectory_id) const {
   absl::MutexLock locker(&mutex_);
@@ -1086,6 +1245,8 @@ PoseGraphInterface::SubmapData PoseGraph2D::GetSubmapData(
   return GetSubmapDataUnderLock(submap_id);
 }
 
+/// @brief 获取所有子图与位姿
+/// @return 
 MapById<SubmapId, PoseGraphInterface::SubmapData>
 PoseGraph2D::GetAllSubmapData() const {
   absl::MutexLock locker(&mutex_);
@@ -1106,23 +1267,39 @@ PoseGraph2D::GetAllSubmapPoses() const {
   return submap_poses;
 }
 
+/// @brief 求某条轨迹的 global_T_local
+/// @param global_submap_poses 
+/// @param trajectory_id 
+/// @return 
 transform::Rigid3d PoseGraph2D::ComputeLocalToGlobalTransform(
     const MapById<SubmapId, optimization::SubmapSpec2D>& global_submap_poses,
     const int trajectory_id) const {
+  // 1. 先找出当前 trajectory_id 下有哪些 submap
   auto begin_it = global_submap_poses.BeginOfTrajectory(trajectory_id);
   auto end_it = global_submap_poses.EndOfTrajectory(trajectory_id);
+
+  // 如果这条 trajectory 还没有 submap，说明这个 trajectory 还没有任何 submap global pose
   if (begin_it == end_it) {
+    // case 1: 这条 trajectory 有初始外部位姿
     const auto it = data_.initial_trajectory_poses.find(trajectory_id);
     if (it != data_.initial_trajectory_poses.end()) {
+      // 取得目标 trajectory 在指定时间的 global pose，然后乘上 it->second.relative_pose
+      // 得到当前 trajectory 的初始 global_T_local
+      // global_T_local_of_this_trajectory = global_T_reference_trajectory_at_time * reference_T_this_local
       return GetInterpolatedGlobalTrajectoryPose(it->second.to_trajectory_id,
                                                  it->second.time) *
              it->second.relative_pose;
     } else {
+      // traj 没有初始位姿
       return transform::Rigid3d::Identity();
     }
   }
+
+  // 2. 如果已经有 submap，取最后一个优化过的 submap
+  // 因为最后一个通常最靠近当前前端 local SLAM 的时间，拿它估计 local -> global 更适合给后续新 node/submap 做 global 初值
   const SubmapId last_optimized_submap_id = std::prev(end_it)->id;
   // Accessing 'local_pose' in Submap is okay, since the member is const.
+  // 用 submap 的 global pose 和 local pose 计算 global_T_local
   return transform::Embed3D(
              global_submap_poses.at(last_optimized_submap_id).global_pose) *
          data_.submap_data.at(last_optimized_submap_id)
@@ -1204,6 +1381,8 @@ void PoseGraph2D::TrimmingHandle::SetTrajectoryState(int trajectory_id,
   parent_->data_.trajectories_state[trajectory_id].state = state;
 }
 
+/// @brief 删除某个子图
+/// @param submap_id 
 void PoseGraph2D::TrimmingHandle::TrimSubmap(const SubmapId& submap_id) {
   // TODO(hrapp): We have to make sure that the trajectory has been finished
   // if we want to delete the last submaps.

@@ -40,6 +40,8 @@ CollatedTrajectoryBuilder::CollatedTrajectoryBuilder(
       wrapped_trajectory_builder_(std::move(wrapped_trajectory_builder)),
       last_logging_time_(std::chrono::steady_clock::now()) {
   absl::flat_hash_set<std::string> expected_sensor_id_strings;
+  // 不是所有传感器都必须严格参与“时间对齐等待机制” landmark 如果不要求 collate，就不加入 expected set
+  // fixed frame pose 如果不要求 collate，也不加入 expected set
   for (const auto& sensor_id : expected_sensor_ids) {
     if (sensor_id.type == SensorId::SensorType::LANDMARK &&
         !collate_landmarks_) {
@@ -51,6 +53,7 @@ CollatedTrajectoryBuilder::CollatedTrajectoryBuilder(
     }
     expected_sensor_id_strings.insert(sensor_id.id);
   }
+  // 注册这条 trajectory 的 expected sensor 集合并提供回调
   sensor_collator_->AddTrajectory(
       trajectory_id, expected_sensor_id_strings,
       [this](const std::string& sensor_id, std::unique_ptr<sensor::Data> data) {
@@ -59,6 +62,8 @@ CollatedTrajectoryBuilder::CollatedTrajectoryBuilder(
 }
 
 void CollatedTrajectoryBuilder::AddData(std::unique_ptr<sensor::Data> data) {
+  // 上游把各种数据交给它，它附上 trajectory_id，然后统一丢给 collator
+  // 排序、阻塞、释放时机，都在 collator 里
   sensor_collator_->AddSensorData(trajectory_id_, std::move(data));
 }
 
@@ -75,6 +80,7 @@ void CollatedTrajectoryBuilder::HandleCollatedSensorData(
   }
   it->second.Pulse(data->GetTime());
 
+  // 记录每个 sensor 的输入频率
   if (std::chrono::steady_clock::now() - last_logging_time_ >
       common::FromSeconds(kSensorDataRatesLoggingPeriodSeconds)) {
     for (const auto& pair : rate_timers_) {
@@ -83,6 +89,7 @@ void CollatedTrajectoryBuilder::HandleCollatedSensorData(
     last_logging_time_ = std::chrono::steady_clock::now();
   }
 
+  // 让data自己分发
   data->AddToTrajectoryBuilder(wrapped_trajectory_builder_.get());
 }
 

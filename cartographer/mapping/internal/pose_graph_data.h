@@ -83,7 +83,7 @@ struct PoseGraphData {
   // Set of all initial trajectory poses.
   std::map<int, PoseGraph::InitialTrajectoryPose> initial_trajectory_poses;
 
-  std::vector<PoseGraphInterface::Constraint> constraints;
+  std::vector<PoseGraphInterface::Constraint> constraints; // 约束结果
 };
 
 }  // namespace mapping

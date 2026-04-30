@@ -30,6 +30,7 @@ namespace mapping {
 
 // Wires up the complete SLAM stack with TrajectoryBuilders (for local submaps)
 // and a PoseGraph for loop closure.
+// 将完整的 SLAM 堆栈连接起来，包括用于本地子地图的 轨迹构建器 和用于 回环闭合的 位姿图。
 class MapBuilder : public MapBuilderInterface {
  public:
   explicit MapBuilder(const proto::MapBuilderOptions &options);
@@ -38,11 +39,13 @@ class MapBuilder : public MapBuilderInterface {
   MapBuilder(const MapBuilder &) = delete;
   MapBuilder &operator=(const MapBuilder &) = delete;
 
+  // 最关键的方法，给系统增加一条轨迹
   int AddTrajectoryBuilder(
       const std::set<SensorId> &expected_sensor_ids,
       const proto::TrajectoryBuilderOptions &trajectory_options,
       LocalSlamResultCallback local_slam_result_callback) override;
 
+  // 通过pbstream加载加载旧地图
   int AddTrajectoryForDeserialization(
       const proto::TrajectoryBuilderOptionsWithSensorIds
           &options_with_sensor_ids_proto) override;
@@ -83,16 +86,16 @@ class MapBuilder : public MapBuilderInterface {
   }
 
  private:
-  const proto::MapBuilderOptions options_;
-  common::ThreadPool thread_pool_;
+  const proto::MapBuilderOptions options_; // 总配置
+  common::ThreadPool thread_pool_; // 后台线程池
 
-  std::unique_ptr<PoseGraph> pose_graph_;
+  std::unique_ptr<PoseGraph> pose_graph_; // 后端优化器
 
-  std::unique_ptr<sensor::CollatorInterface> sensor_collator_;
+  std::unique_ptr<sensor::CollatorInterface> sensor_collator_; // 多传感器时间整理器
   std::vector<std::unique_ptr<mapping::TrajectoryBuilderInterface>>
-      trajectory_builders_;
+      trajectory_builders_; // 轨迹构建器列表，每个轨迹一个
   std::vector<proto::TrajectoryBuilderOptionsWithSensorIds>
-      all_trajectory_builder_options_;
+      all_trajectory_builder_options_; // 把每条轨迹的配置也记下来，供保存/恢复状态用
 };
 
 std::unique_ptr<MapBuilderInterface> CreateMapBuilder(

@@ -40,6 +40,7 @@ namespace mapping {
 
 // Wires up the local SLAM stack (i.e. pose extrapolator, scan matching, etc.)
 // without loop closure.
+// 连接 local SLAM 栈（即位姿外推器、扫描匹配等）不进行闭环检测
 // TODO(gaschler): Add test for this class similar to the 3D test.
 class LocalTrajectoryBuilder2D {
  public:
@@ -100,12 +101,12 @@ class LocalTrajectoryBuilder2D {
   void InitializeExtrapolator(common::Time time);
 
   const proto::LocalTrajectoryBuilderOptions2D options_;
-  ActiveSubmaps2D active_submaps_;
+  ActiveSubmaps2D active_submaps_; // 当前正在维护的2D子图
 
-  MotionFilter motion_filter_;
+  MotionFilter motion_filter_; // 决定哪些结果不值得插图
   scan_matching::RealTimeCorrelativeScanMatcher2D
-      real_time_correlative_scan_matcher_;
-  scan_matching::CeresScanMatcher2D ceres_scan_matcher_;
+      real_time_correlative_scan_matcher_; // 可选的粗匹配器
+  scan_matching::CeresScanMatcher2D ceres_scan_matcher_; // 精细匹配器
 
   std::unique_ptr<PoseExtrapolator> extrapolator_;
 
@@ -116,7 +117,7 @@ class LocalTrajectoryBuilder2D {
   absl::optional<double> last_thread_cpu_time_seconds_;
   absl::optional<common::Time> last_sensor_time_;
 
-  RangeDataCollator range_data_collator_;
+  RangeDataCollator range_data_collator_; // 同一条轨迹内多个 range sensor 的点云拼接/对齐
 };
 
 }  // namespace mapping

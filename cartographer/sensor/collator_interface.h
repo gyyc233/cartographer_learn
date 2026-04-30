@@ -40,17 +40,20 @@ class CollatorInterface {
 
   // Adds a trajectory to produce sorted sensor output for. Calls 'callback'
   // for each collated sensor data.
+  // 声明一条新轨迹，告诉它期望哪些 sensor
   virtual void AddTrajectory(
       int trajectory_id,
       const absl::flat_hash_set<std::string>& expected_sensor_ids,
       const Callback& callback) = 0;
 
   // Marks 'trajectory_id' as finished.
+  // 告诉它这条轨迹结束了
   virtual void FinishTrajectory(int trajectory_id) = 0;
 
   // Adds 'data' for 'trajectory_id' to be collated. 'data' must contain valid
   // sensor data. Sensor packets with matching 'data.sensor_id_' must be added
   // in time order.
+  // 往这个轨迹里喂数据，同一 sensor_id 的 packet 必须按时间顺序加入
   virtual void AddSensorData(int trajectory_id, std::unique_ptr<Data> data) = 0;
 
   // Dispatches all queued sensor packets. May only be called once.
