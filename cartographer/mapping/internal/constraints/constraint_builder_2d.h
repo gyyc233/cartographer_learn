@@ -47,6 +47,7 @@ namespace constraints {
 
 // Returns (map <- submap) where 'submap' is a coordinate system at the origin
 // of the Submap.
+// 返回 map<- submap 的变换，其中 submap 是 Submap 的原点坐标系。
 transform::Rigid2d ComputeSubmapPose(const Submap2D& submap);
 
 // Asynchronously computes constraints.
@@ -57,6 +58,13 @@ transform::Rigid2d ComputeSubmapPose(const Submap2D& submap);
 // and another MaybeAdd(Global)Constraint()/WhenDone() cycle can follow.
 //
 // This class is thread-safe.
+
+// 它是异步的，调用模式是：
+// MaybeAddConstraint / MaybeAddGlobalConstraint 多次
+// NotifyEndOfNode
+// WhenDone(callback)
+// callback 拿到所有成功约束
+
 class ConstraintBuilder2D {
  public:
   using Constraint = PoseGraphInterface::Constraint;
